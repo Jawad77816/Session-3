@@ -1,0 +1,230 @@
+//@version=5
+// =====================================================================
+//  FVG Breakout Sniper  (SMC / ICT)  -  TradingView indicator
+//
+//  Strategy (from the analysed video):
+//    1) Valid BREAKOUT (BOS) of a swing support/resistance.
+//    2) A small FVG (Fair Value Gap / 3-candle imbalance) left behind
+//       by the impulse JUST BEFORE the breakout.
+//    3) LOCATION confluence: a fresh Higher-High / Lower-Low, and/or
+//       near a Higher-Timeframe support/resistance.
+//    -> ENTRY : limit inside the FVG.
+//    -> SL    : beyond the last swing low (buy) / high (sell).
+//    -> TP    : fixed Risk:Reward (default 1:2).
+//
+//  Signals are evaluated on confirmed swings + bar close (same rules as
+//  the MT5 version). One signal per swing break.
+// =====================================================================
+indicator("FVG Breakout Sniper", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500)
+
+// ----------------------------- Inputs --------------------------------
+grpS = "Structure / Breakout"
+swingLen   = input.int(3, "Swing strength (pivot bars each side)", minval=1, group=grpS)
+
+grpF = "Fair Value Gap (FVG)"
+minFVGticks = input.float(50, "Min FVG size (ticks)  [Gold 50 = $0.50]", minval=0, group=grpF)
+maxFVGtoBOS = input.int(12, "Max bars between FVG and breakout", minval=1, group=grpF)
+
+grpL = "Location / Confluence"
+requireKey  = input.bool(true, "Require HH/LL confluence", group=grpL)
+useHTF      = input.bool(true, "Allow HTF S/R confluence", group=grpL)
+htfTF       = input.timeframe("240", "Higher timeframe", group=grpL)
+htfPivLen   = input.int(2, "HTF pivot strength", minval=1, group=grpL)
+htfProxTicks= input.float(300, "HTF proximity (ticks)", group=grpL)
+
+grpT = "Trade Levels"
+rr          = input.float(2.0, "Reward : Risk", minval=0.1, step=0.1, group=grpT)
+slBufTicks  = input.float(20, "SL buffer (ticks)", group=grpT)
+entryDepth  = input.float(0.0, "Entry depth in FVG (0=edge, 0.5=mid, 1=far)", minval=0, maxval=1, step=0.1, group=grpT)
+
+grpV = "Visuals"
+drawFVG     = input.bool(true, "Draw FVG zone", group=grpV)
+drawLevels  = input.bool(true, "Draw Entry / SL / TP", group=grpV)
+projBars    = input.int(30, "Project right (bars)", minval=1, group=grpV)
+bullCol     = input.color(color.new(color.green, 80), "Bull FVG fill", group=grpV)
+bearCol     = input.color(color.new(color.red,   80), "Bear FVG fill", group=grpV)
+enCol       = input.color(color.yellow, "Entry", group=grpV)
+slCol       = input.color(color.red,    "SL", group=grpV)
+tpCol       = input.color(color.lime,   "TP", group=grpV)
+showTable   = input.bool(true, "Show info table", group=grpV)
+
+grpA = "Alerts"
+useAlert    = input.bool(true, "Fire alert() on signal", group=grpA)
+
+// --------------------------- Derived ---------------------------------
+tick    = syminfo.mintick
+minFVG  = minFVGticks  * tick
+slBuf   = slBufTicks   * tick
+htfProx = htfProxTicks * tick
+
+// ------------------------ Swing tracking -----------------------------
+phv = ta.pivothigh(swingLen, swingLen)
+plv = ta.pivotlow(swingLen, swingLen)
+
+var float lastSH   = na
+var float prevSH   = na
+var bool  shBroken = true
+var float lastSL   = na
+var float prevSL   = na
+var bool  slBrokenF= true
+
+if not na(phv)
+    prevSH   := lastSH
+    lastSH   := phv
+    shBroken := false
+if not na(plv)
+    prevSL    := lastSL
+    lastSL    := plv
+    slBrokenF := false
+
+// --------------------- HTF support/resistance ------------------------
+f_htf() =>
+    var float h = na
+    var float l = na
+    p_h = ta.pivothigh(htfPivLen, htfPivLen)
+    p_l = ta.pivotlow(htfPivLen, htfPivLen)
+    if not na(p_h)
+        h := p_h
+    if not na(p_l)
+        l := p_l
+    [h, l]
+
+[htfH, htfL] = request.security(syminfo.tickerid, htfTF, f_htf(), lookahead=barmerge.lookahead_off)
+
+nearHTF(level) =>
+    res = false
+    if useHTF
+        if not na(htfH) and math.abs(level - htfH) <= htfProx
+            res := true
+        if not na(htfL) and math.abs(level - htfL) <= htfProx
+            res := true
+    res
+
+// --------------------------- FVG finders -----------------------------
+// Bullish FVG (3-candle up imbalance): low[i] > high[i+2]. Most recent first.
+f_findBull(ceilPrice) =>
+    found = false
+    ftop  = 0.0
+    fbot  = 0.0
+    foff  = 0
+    for i = 0 to maxFVGtoBOS
+        t = low[i]
+        b = high[i + 2]
+        if not found and not na(t) and not na(b)
+            if t > b and (t - b) >= minFVG and t < ceilPrice
+                found := true
+                ftop  := t
+                fbot  := b
+                foff  := i
+    [found, ftop, fbot, foff]
+
+// Bearish FVG (3-candle down imbalance): high[i] < low[i+2]. Most recent first.
+f_findBear(floorPrice) =>
+    found = false
+    ftop  = 0.0
+    fbot  = 0.0
+    foff  = 0
+    for i = 0 to maxFVGtoBOS
+        b = high[i]
+        t = low[i + 2]
+        if not found and not na(t) and not na(b)
+            if b < t and (t - b) >= minFVG and b > floorPrice
+                found := true
+                ftop  := t
+                fbot  := b
+                foff  := i
+    [found, ftop, fbot, foff]
+
+// --------------------------- Signals ---------------------------------
+buySignal  = false
+sellSignal = false
+
+var string lastDir = "-"
+var float  sigEn = na
+var float  sigSL = na
+var float  sigTP = na
+
+// ---- Bullish BOS ----
+if not na(lastSH) and not shBroken and close > lastSH and close[1] <= lastSH
+    shBroken := true
+    okLoc = true
+    if requireKey
+        hh = not na(prevSH) and lastSH > prevSH
+        okLoc := hh or nearHTF(lastSH)
+    if okLoc and not na(lastSL)
+        [fFound, fTop, fBot, fOff] = f_findBull(close)
+        if fFound and fTop > lastSL
+            entry = fTop - entryDepth * (fTop - fBot)
+            sl    = lastSL - slBuf
+            if entry > sl
+                tp = entry + rr * (entry - sl)
+                buySignal := true
+                lastDir := "BUY"
+                sigEn := entry
+                sigSL := sl
+                sigTP := tp
+                if drawFVG
+                    box.new(left=bar_index - fOff - 2, top=fTop, right=bar_index + projBars, bottom=fBot, bgcolor=bullCol, border_color=color.new(color.green, 40))
+                if drawLevels
+                    line.new(bar_index, entry, bar_index + projBars, entry, color=enCol, width=2)
+                    line.new(bar_index, sl,    bar_index + projBars, sl,    color=slCol, style=line.style_dashed)
+                    line.new(bar_index, tp,    bar_index + projBars, tp,    color=tpCol, style=line.style_dashed)
+                    label.new(bar_index + projBars, entry, "Entry " + str.tostring(entry, format.mintick), style=label.style_label_left, color=enCol, textcolor=color.black, size=size.small)
+                    label.new(bar_index + projBars, sl,    "SL "    + str.tostring(sl,    format.mintick), style=label.style_label_left, color=slCol, textcolor=color.white, size=size.small)
+                    label.new(bar_index + projBars, tp,    "TP "    + str.tostring(tp,    format.mintick), style=label.style_label_left, color=tpCol, textcolor=color.black, size=size.small)
+
+// ---- Bearish BOS ----
+if not na(lastSL) and not slBrokenF and close < lastSL and close[1] >= lastSL
+    slBrokenF := true
+    okLoc = true
+    if requireKey
+        ll = not na(prevSL) and lastSL < prevSL
+        okLoc := ll or nearHTF(lastSL)
+    if okLoc and not na(lastSH)
+        [fFound, fTop, fBot, fOff] = f_findBear(close)
+        if fFound and fBot < lastSH
+            entry = fBot + entryDepth * (fTop - fBot)
+            sl    = lastSH + slBuf
+            if entry < sl
+                tp = entry - rr * (sl - entry)
+                sellSignal := true
+                lastDir := "SELL"
+                sigEn := entry
+                sigSL := sl
+                sigTP := tp
+                if drawFVG
+                    box.new(left=bar_index - fOff - 2, top=fTop, right=bar_index + projBars, bottom=fBot, bgcolor=bearCol, border_color=color.new(color.red, 40))
+                if drawLevels
+                    line.new(bar_index, entry, bar_index + projBars, entry, color=enCol, width=2)
+                    line.new(bar_index, sl,    bar_index + projBars, sl,    color=slCol, style=line.style_dashed)
+                    line.new(bar_index, tp,    bar_index + projBars, tp,    color=tpCol, style=line.style_dashed)
+                    label.new(bar_index + projBars, entry, "Entry " + str.tostring(entry, format.mintick), style=label.style_label_left, color=enCol, textcolor=color.black, size=size.small)
+                    label.new(bar_index + projBars, sl,    "SL "    + str.tostring(sl,    format.mintick), style=label.style_label_left, color=slCol, textcolor=color.white, size=size.small)
+                    label.new(bar_index + projBars, tp,    "TP "    + str.tostring(tp,    format.mintick), style=label.style_label_left, color=tpCol, textcolor=color.black, size=size.small)
+
+// ---------------------------- Arrows ---------------------------------
+plotshape(buySignal,  title="Buy Setup",  style=shape.triangleup,   location=location.belowbar, color=color.new(color.blue, 0), size=size.small)
+plotshape(sellSignal, title="Sell Setup", style=shape.triangledown, location=location.abovebar, color=color.new(color.red,  0), size=size.small)
+
+// ---------------------------- Alerts ---------------------------------
+alertcondition(buySignal,  "Buy Setup",  "FVG Breakout Sniper: BUY setup")
+alertcondition(sellSignal, "Sell Setup", "FVG Breakout Sniper: SELL setup")
+
+if useAlert and buySignal
+    alert("FVG Sniper BUY | Entry " + str.tostring(sigEn, format.mintick) + "  SL " + str.tostring(sigSL, format.mintick) + "  TP " + str.tostring(sigTP, format.mintick), alert.freq_once_per_bar_close)
+if useAlert and sellSignal
+    alert("FVG Sniper SELL | Entry " + str.tostring(sigEn, format.mintick) + "  SL " + str.tostring(sigSL, format.mintick) + "  TP " + str.tostring(sigTP, format.mintick), alert.freq_once_per_bar_close)
+
+// --------------------------- Info table ------------------------------
+var table tbl = table.new(position.top_right, 2, 5, border_width=1)
+if showTable and barstate.islast
+    table.cell(tbl, 0, 0, "FVG Sniper", text_color=color.white, bgcolor=color.new(color.gray, 0))
+    table.cell(tbl, 1, 0, syminfo.ticker + " " + timeframe.period, text_color=color.white, bgcolor=color.new(color.gray, 0))
+    table.cell(tbl, 0, 1, "Last", text_color=color.white)
+    table.cell(tbl, 1, 1, lastDir, text_color=(lastDir == "BUY" ? color.lime : lastDir == "SELL" ? color.red : color.silver))
+    table.cell(tbl, 0, 2, "Entry", text_color=color.white)
+    table.cell(tbl, 1, 2, na(sigEn) ? "-" : str.tostring(sigEn, format.mintick), text_color=color.yellow)
+    table.cell(tbl, 0, 3, "SL", text_color=color.white)
+    table.cell(tbl, 1, 3, na(sigSL) ? "-" : str.tostring(sigSL, format.mintick), text_color=color.red)
+    table.cell(tbl, 0, 4, "TP", text_color=color.white)
+    table.cell(tbl, 1, 4, na(sigTP) ? "-" : str.tostring(sigTP, format.mintick), text_color=color.lime)
